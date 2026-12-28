@@ -84,6 +84,12 @@ capability at `0x5000_0000`, copies through its own 256 KiB DMA window at
 `0x3000_0000`, and drops the capability after replying. Handles are
 VFS-local integers (1..63); they are not kernel handles.
 
+The VFS protocol requires absolute paths. The `shell` normalizes a
+relative path by prepending `/` (there is no per-process cwd in 0.3.0), so
+`mkdir pop` and `mkdir /pop` address the same directory. The shell also
+handles Backspace/Delete (`0x7f`/`0x08`) and ignores ANSI escape
+sequences from arrow/function keys.
+
 ## Capability flow
 
 ### Boot wiring

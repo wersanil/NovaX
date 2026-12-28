@@ -312,9 +312,11 @@ cargo build --release -p novax_heart     # kernel + userspace ELFs
 ```
 
 `mkfs.sh` writes `/readme.txt`, `/bin/hello` and `/bin/crash` from
-`build/user/*.elf`. `qemu_run.sh`/`qemu_gui.sh` and the integration
-scripts create `build/disk.img` if it is missing. `tools/test.sh` runs
-the kernel self-tests without a disk.
+`build/user/*.elf`. `qemu_run.sh`/`qemu_gui.sh` create `build/disk.img`
+if it is missing; each integration script uses its own
+`build/<name>-disk.img` (v03 uses `build/v03-disk.img`) so tests do not
+collide with an interactive QEMU. `tools/test.sh` runs the kernel
+self-tests without a disk.
 
 `qemu_gui.sh` keeps the serial log in the terminal (`-serial mon:stdio`)
 and opens QEMU's default display with `-vga std`. Set `QEMU_DISPLAY=sdl`

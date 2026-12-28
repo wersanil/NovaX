@@ -127,6 +127,10 @@ The disk holds an NXFS v1 filesystem with `/readme.txt`, `/bin/hello` and
 `/bin/crash`; the kernel and all storage services still run without any
 built-in filesystem.
 
+In the shell, Backspace/Delete edit the current line and ANSI escape
+sequences from arrow/function keys are ignored. File paths may be absolute
+(`/data/x`) or root-relative (`data/x`); the shell prepends `/`.
+
 ### Checks
 
 | Script | What it proves |

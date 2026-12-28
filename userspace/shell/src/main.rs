@@ -90,6 +90,28 @@ fn trim(mut s: &[u8]) -> &[u8] {
     s
 }
 
+/// The VFS protocol takes absolute paths; the shell treats a relative
+/// path as relative to `/` (there is no per-process cwd in 0.3.0).
+fn normalize<'a>(path: &'a [u8], buf: &'a mut [u8; vfs_abi::VFS_NAME_MAX]) -> Option<&'a [u8]> {
+    if path.is_empty() {
+        return None;
+    }
+    if path[0] == b'/' {
+        if path.len() <= vfs_abi::VFS_NAME_MAX {
+            Some(path)
+        } else {
+            None
+        }
+    } else {
+        if path.len() + 1 > vfs_abi::VFS_NAME_MAX {
+            return None;
+        }
+        buf[0] = b'/';
+        buf[1..1 + path.len()].copy_from_slice(path);
+        Some(&buf[..1 + path.len()])
+    }
+}
+
 fn copy_to_dma(dma: u64, data: &[u8]) {
     // SAFETY: the shell owns a writable 256 KiB DMA window at `dma`.
     unsafe {
@@ -140,6 +162,8 @@ fn vfs_call(req: &[u8; VFS_REQUEST_LEN], data: bool, rights: u32) -> Option<VfsR
 }
 
 fn vfs_open(path: &[u8], flags: u32) -> Option<u32> {
+    let mut pbuf = [0u8; vfs_abi::VFS_NAME_MAX];
+    let path = normalize(path, &mut pbuf)?;
     let req = vfs_abi::encode_path(VFS_OP_OPEN, flags, path)?;
     let reply = vfs_call(&req, false, 0)?;
     if reply.status == VFS_OK {
@@ -155,6 +179,8 @@ fn vfs_close(handle: u32) {
 }
 
 fn vfs_stat(path: &[u8]) -> Option<(u64, u32)> {
+    let mut pbuf = [0u8; vfs_abi::VFS_NAME_MAX];
+    let path = normalize(path, &mut pbuf)?;
     let req = vfs_abi::encode_path(VFS_OP_STAT, 0, path)?;
     let reply = vfs_call(&req, false, 0)?;
     if reply.status == VFS_OK {
@@ -250,6 +276,11 @@ fn cmd_write(path: &[u8], text: &[u8], dma: u64) {
 }
 
 fn cmd_mkdir(path: &[u8]) {
+    let mut pbuf = [0u8; vfs_abi::VFS_NAME_MAX];
+    let Some(path) = normalize(path, &mut pbuf) else {
+        write(b"shell: mkdir: bad path\n");
+        return;
+    };
     let Some(req) = vfs_abi::encode_path(VFS_OP_MKDIR, 0, path) else {
         write(b"shell: mkdir: name too long\n");
         return;
@@ -261,6 +292,11 @@ fn cmd_mkdir(path: &[u8]) {
 }
 
 fn cmd_rm(path: &[u8]) {
+    let mut pbuf = [0u8; vfs_abi::VFS_NAME_MAX];
+    let Some(path) = normalize(path, &mut pbuf) else {
+        write(b"shell: rm: bad path\n");
+        return;
+    };
     let Some(req) = vfs_abi::encode_path(VFS_OP_UNLINK, 0, path) else {
         write(b"shell: rm: name too long\n");
         return;
@@ -389,6 +425,7 @@ pub extern "C" fn _start() -> ! {
     let mut line = [0u8; LINE_MAX];
     let mut len = 0usize;
     let mut byte = [0u8; 1];
+    let mut esc_state = 0u8;
 
     loop {
         let n = abi::recv(CAP_IN, &mut byte);
@@ -396,14 +433,41 @@ pub extern "C" fn _start() -> ! {
             yield_now();
             continue;
         }
+        let b = byte[0];
 
-        match byte[0] {
+        // Drop ANSI escape sequences (arrow/function keys) instead of
+        // appending them to the command line.
+        if esc_state == 1 {
+            if b == b'[' || b == b'O' {
+                esc_state = 2;
+            } else {
+                esc_state = 0;
+            }
+            continue;
+        }
+        if esc_state == 2 {
+            if (0x40..=0x7e).contains(&b) {
+                esc_state = 0;
+            }
+            continue;
+        }
+
+        match b {
+            0x1b => esc_state = 1,
             b'\r' | b'\n' => {
                 if len > 0 {
                     run_command(&line[..len], dma);
                     len = 0;
                 }
             }
+            0x7f | 0x08 => {
+                // Backspace/Delete: the serial driver already echoed the
+                // byte, so just remove the previous character from the line.
+                if len > 0 {
+                    len -= 1;
+                }
+            }
+            b if b < 0x20 => {}
             b if len < LINE_MAX => {
                 line[len] = b;
                 len += 1;
