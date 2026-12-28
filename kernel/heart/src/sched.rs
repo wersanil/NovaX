@@ -51,6 +51,12 @@ pub struct Tcb {
     /// Set as soon as the process is known to be dying; `state` follows
     /// after the capability cleanup has finished.
     pub died: bool,
+    /// Exit code for a clean exit, or the exception vector for a fault.
+    pub exit_status: u64,
+    /// `0` = clean exit, `1` = ring-3 fault.
+    pub exit_reason: u32,
+    /// Threads blocked in `SYS_WAIT`; `0` is empty, otherwise `id + 1`.
+    pub waiters: [ThreadId; 4],
     /// Saved kernel stack pointer used by `switch_context`.
     pub rsp: u64,
     _stack: Option<Box<Stack>>,
@@ -118,6 +124,9 @@ pub fn init() {
             id: 0,
             state: State::Running,
             died: false,
+            exit_status: 0,
+            exit_reason: 0,
+            waiters: [0; 4],
             rsp: 0,
             _stack: None,
             name: "main",
@@ -154,6 +163,9 @@ pub fn init_cpu_idle(cpu: usize) -> ThreadId {
         id,
         state: State::Running,
         died: false,
+        exit_status: 0,
+        exit_reason: 0,
+        waiters: [0; 4],
         rsp: 0,
         _stack: None,
         name: "cpu-idle",
@@ -214,6 +226,9 @@ pub fn spawn_on(name: &'static str, entry: EntryFn, cpu: usize) -> ThreadId {
             id,
             state: State::Ready,
             died: false,
+            exit_status: 0,
+            exit_reason: 0,
+            waiters: [0; 4],
             rsp: initial_rsp,
             _stack: Some(stack),
             name,
@@ -296,6 +311,9 @@ fn spawn_user_inner(
             id,
             state: initial_state,
             died: false,
+            exit_status: 0,
+            exit_reason: 0,
+            waiters: [0; 4],
             rsp: initial_rsp,
             _stack: Some(stack),
             name,
@@ -522,12 +540,63 @@ pub fn cpu_of(tid: ThreadId) -> Option<usize> {
     s.threads.iter().find(|t| t.id == tid).map(|t| t.cpu)
 }
 
-/// Mark `tid` as dying before its capabilities are revoked.
-pub fn mark_died(tid: ThreadId) {
+/// Record the exit status and mark `tid` dead. Returns the waiters that must
+/// be woken after the scheduler lock has been released.
+pub fn set_exit_info(tid: ThreadId, status: u64, reason: u32) -> [ThreadId; 4] {
     let mut s = SCHEDULER.get().expect("sched").lock();
+    let mut waiters = [0; 4];
     if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
+        t.exit_status = status;
+        t.exit_reason = reason;
         t.died = true;
+        waiters = t.waiters;
+        t.waiters = [0; 4];
     }
+    waiters
+}
+
+/// Exit status of `tid` once it has died.
+pub fn exit_info(tid: ThreadId) -> Option<(u64, u32)> {
+    let s = SCHEDULER.get().expect("sched").lock();
+    s.threads.iter().find(|t| t.id == tid).and_then(|t| {
+        if t.died {
+            Some((t.exit_status, t.exit_reason))
+        } else {
+            None
+        }
+    })
+}
+
+/// Outcome of registering a `SYS_WAIT` waiter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitRegistration {
+    /// The waiter is queued on the child.
+    Registered,
+    /// The child is already dead; the caller should read `exit_info`.
+    Dead,
+    /// The child's four-slot wait list is full.
+    Full,
+}
+
+/// Register `waiter` on `tid`'s wait list.
+pub fn register_waiter(tid: ThreadId, waiter: ThreadId) -> WaitRegistration {
+    let mut s = SCHEDULER.get().expect("sched").lock();
+    let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) else {
+        return WaitRegistration::Dead;
+    };
+    if t.died {
+        return WaitRegistration::Dead;
+    }
+    for slot in t.waiters.iter_mut() {
+        if *slot == waiter + 1 {
+            return WaitRegistration::Registered;
+        }
+        if *slot == 0 {
+            *slot = waiter + 1;
+            return WaitRegistration::Registered;
+        }
+    }
+    WaitRegistration::Full
 }
 
 /// True once `process_died` has started for `tid`.

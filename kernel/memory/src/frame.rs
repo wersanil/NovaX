@@ -147,6 +147,39 @@ impl FrameAllocator {
         None
     }
 
+    /// Allocate `pages` physically contiguous frames.
+    ///
+    /// Legacy virtio requires virtqueues (and DMA payloads) to be physically
+    /// contiguous. The bitmap is scanned from frame 0 for a free run, so the
+    /// result is page-aligned and every frame in `start..start+pages` is
+    /// owned by the caller. Returns `None` when no such run exists.
+    pub fn alloc_contiguous(&mut self, pages: u64) -> Option<PhysFrame> {
+        if pages == 0 || pages > self.total_frames {
+            return None;
+        }
+        let mut run_start = 0u64;
+        let mut run_len = 0u64;
+        for frame in 0..self.total_frames {
+            if !test_bit(self.bitmap, frame) {
+                if run_len == 0 {
+                    run_start = frame;
+                }
+                run_len += 1;
+                if run_len == pages {
+                    for f in run_start..run_start + pages {
+                        set_bit(self.bitmap, f);
+                    }
+                    self.free_count -= pages;
+                    self.next_free_hint = run_start + pages;
+                    return Some(PhysFrame { number: run_start });
+                }
+            } else {
+                run_len = 0;
+            }
+        }
+        None
+    }
+
     /// Return a frame to the allocator. Must not be called twice for the
     /// same frame (debug builds assert on double free).
     pub fn free(&mut self, frame: PhysFrame) {

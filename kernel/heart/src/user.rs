@@ -349,23 +349,42 @@ pub struct CapGrant {
 /// Programs that ring 3 may spawn by id.
 pub const PROG_V02_SERVER: u64 = 1;
 pub const PROG_V02_CLIENT: u64 = 2;
+/// NXFS VFS server (spawned by the supervisor).
+pub const PROG_VFS: u64 = 3;
+/// Command server (spawned by the supervisor).
+pub const PROG_INIT: u64 = 4;
+/// Shell (spawned by the supervisor).
+pub const PROG_SHELL: u64 = 5;
 
 fn program_elf(id: u64) -> Option<&'static [u8]> {
     match id {
         PROG_V02_SERVER => Some(include_bytes!(concat!(env!("OUT_DIR"), "/v02_server.elf"))),
         PROG_V02_CLIENT => Some(include_bytes!(concat!(env!("OUT_DIR"), "/v02_client.elf"))),
+        PROG_VFS => Some(include_bytes!(concat!(env!("OUT_DIR"), "/vfs.elf"))),
+        PROG_INIT => Some(include_bytes!(concat!(env!("OUT_DIR"), "/init.elf"))),
+        PROG_SHELL => Some(include_bytes!(concat!(env!("OUT_DIR"), "/shell.elf"))),
         _ => None,
     }
 }
 
-/// Load an embedded program into a fresh address space, populate its cspace
-/// from `grants`, install a `Process` capability in the caller's cspace and
-/// only then make the child runnable.
+/// Load an embedded program into a fresh address space and spawn it.
 pub fn spawn_program(prog_id: u64, grants: &[CapGrant]) -> Result<u8, UserError> {
+    let elf = program_elf(prog_id).ok_or(UserError::BadProgram)?;
+    spawn_from_elf(elf, grants)
+}
+
+/// Load an ELF image from memory into a fresh address space, populate its
+/// cspace from `grants`, install a `Process` capability in the caller's
+/// cspace and only then make the child runnable.
+///
+/// A grant keeps the source capability's kind: `SYS_SPAWN` hands out
+/// authority explicitly and does not implicitly convert an allocated
+/// `DmaMapped` window into a shared view. Use `SEND_CAP`/`CALL` to transfer
+/// a `DmaMapped` capability as a `Shm`.
+pub fn spawn_from_elf(elf: &[u8], grants: &[CapGrant]) -> Result<u8, UserError> {
     if grants.len() > 8 {
         return Err(UserError::TooManyGrants);
     }
-    let elf = program_elf(prog_id).ok_or(UserError::BadProgram)?;
 
     // Validate and pin every parent capability before touching memory.
     let mut sources = [(
@@ -461,8 +480,7 @@ pub fn spawn_program(prog_id: u64, grants: &[CapGrant]) -> Result<u8, UserError>
 
     sched::wake_thread(tid);
     serial_println!(
-        "spawn: program {} -> thread {} pml4={:#x} proc_slot={}",
-        prog_id,
+        "spawn: -> thread {} pml4={:#x} proc_slot={}",
         tid,
         space.pml4_phys(),
         slot

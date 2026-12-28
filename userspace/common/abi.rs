@@ -34,6 +34,9 @@ pub const SYS_NOTIFY_POLL: u64 = 23;
 pub const SYS_NOTIFY_BIND: u64 = 24;
 pub const SYS_SPAWN: u64 = 25;
 pub const SYS_MAP_SHARED: u64 = 26;
+pub const SYS_SPAWN_IMAGE: u64 = 27;
+pub const SYS_WAIT: u64 = 28;
+pub const SYS_CAP_DROP: u64 = 29;
 
 /// Capability rights (mirror of the kernel constants).
 pub const CAP_READ: u32 = 1;
@@ -55,6 +58,9 @@ pub const NOTIFY_SRC_FAULT: u64 = 2;
 /// Program ids accepted by `SYS_SPAWN`.
 pub const PROG_V02_SERVER: u64 = 1;
 pub const PROG_V02_CLIENT: u64 = 2;
+pub const PROG_VFS: u64 = 3;
+pub const PROG_INIT: u64 = 4;
+pub const PROG_SHELL: u64 = 5;
 
 /// Header that prefixes a capability-transferring message.
 #[repr(C)]
@@ -125,6 +131,22 @@ pub struct MapInfo {
     pub phys: u64,
     pub len: u64,
 }
+
+/// Result of `SYS_WAIT`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WaitStatus {
+    /// Exit code for a clean exit, or the exception vector for a fault.
+    pub status: u64,
+    /// 0 = exit, 1 = fault.
+    pub reason: u32,
+    pub reserved: u32,
+}
+
+/// `WaitStatus.reason` for a clean `SYS_EXIT`.
+pub const WAIT_REASON_EXIT: u32 = 0;
+/// `WaitStatus.reason` for a ring-3 fault.
+pub const WAIT_REASON_FAULT: u32 = 1;
 
 /// Raw four-argument syscall (fourth argument in `r10`).
 #[inline(always)]
@@ -290,6 +312,33 @@ pub fn spawn(prog_id: u64, grants: &[CapGrant], meta: &mut SpawnMeta) -> u64 {
             meta as *mut SpawnMeta as u64,
         )
     }
+}
+
+/// Spawn an ELF image held in memory, deriving capabilities from `grants`.
+pub fn spawn_image(img: &[u8], grants: &[CapGrant], meta: &mut SpawnMeta) -> u64 {
+    // SAFETY: `img`, `grants` and `meta` are live for the whole call.
+    unsafe {
+        syscall5(
+            SYS_SPAWN_IMAGE,
+            img.as_ptr() as u64,
+            img.len() as u64,
+            grants.as_ptr() as u64,
+            (grants.len() * core::mem::size_of::<CapGrant>()) as u64,
+            meta as *mut SpawnMeta as u64,
+        )
+    }
+}
+
+/// Wait for a `Process` capability to die and collect its status.
+pub fn wait(proc_cap: u64, status: &mut WaitStatus) -> u64 {
+    // SAFETY: `status` is a live 16-byte buffer.
+    unsafe { syscall3(SYS_WAIT, proc_cap, status as *mut WaitStatus as u64, 0) }
+}
+
+/// Drop one capability (and its derivation subtree).
+pub fn cap_drop(cap: u64) -> u64 {
+    // SAFETY: capability index only.
+    unsafe { syscall3(SYS_CAP_DROP, cap, 0, 0) }
 }
 
 /// Map a read-only shared buffer.

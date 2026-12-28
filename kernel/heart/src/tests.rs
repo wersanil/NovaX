@@ -3,7 +3,7 @@
 //! `run_all` runs synchronously on the BSP and exits QEMU on success; the
 //! thread test is last because its workers never terminate.
 
-use novax_memory::{MemoryError, NO_EXEC, PRESENT, USER, WRITABLE};
+use novax_memory::{MemoryError, PhysFrame, NO_EXEC, PRESENT, USER, WRITABLE};
 
 use crate::cdt;
 use crate::ipc::{self, Message, RecvOutcome};
@@ -16,6 +16,7 @@ pub fn run_all() {
     serial_println!("=== NovaX kernel tests ===");
     test_frame_alloc_and_free();
     test_frame_alloc_1000();
+    test_frame_alloc_contiguous();
     test_paging_map_unmap();
     test_user_range_check();
     test_heap_alloc();
@@ -90,6 +91,37 @@ fn test_frame_alloc_1000() {
     }
     let after = memory_mut(|m| m.frames.free_count());
     assert_eq!(after, before, "free_count restored after mass free");
+    serial_println!("    ok");
+}
+
+fn test_frame_alloc_contiguous() {
+    serial_println!("[test] contiguous frame allocation");
+    let before = memory_mut(|m| m.frames.free_count());
+    let base = memory_mut(|m| m.frames.alloc_contiguous(8)).expect("8 contiguous frames");
+    let mid = memory_mut(|m| m.frames.free_count());
+    assert_eq!(mid, before - 8, "free_count after contiguous alloc");
+
+    for i in 0..8 {
+        assert!(
+            !memory_mut(|m| m.frames.is_free(PhysFrame {
+                number: base.number + i
+            })),
+            "contiguous frame {i} must be marked used"
+        );
+    }
+
+    memory_mut(|m| {
+        for i in 0..8 {
+            m.frames.free(PhysFrame {
+                number: base.number + i,
+            });
+        }
+    });
+    assert_eq!(
+        memory_mut(|m| m.frames.free_count()),
+        before,
+        "free_count restored after contiguous free"
+    );
     serial_println!("    ok");
 }
 
@@ -258,6 +290,12 @@ fn test_cdt_mint_revoke() {
     let _ = cdt::alloc_child(root, 1000, 1, ipc::CapKind::Endpoint(0), ipc::CAP_READ);
     assert_eq!(cdt::revoke_owned(1000), 2);
     assert!(!cdt::exists(root));
+
+    // `drop_root` removes the root itself and every descendant.
+    let root = cdt::alloc_root(1001, 0, ipc::CapKind::Endpoint(0), ipc::CAP_READ).unwrap();
+    let child = cdt::alloc_child(root, 1001, 1, ipc::CapKind::Endpoint(0), ipc::CAP_READ).unwrap();
+    cdt::drop_root(root);
+    assert!(!cdt::exists(root) && !cdt::exists(child));
     serial_println!("    ok");
 }
 

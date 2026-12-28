@@ -158,6 +158,7 @@ pub extern "C" fn _start() -> ! {
         let init_ep = ipc::create_endpoint();
         let shell_in_ep = ipc::create_endpoint();
         let shell_reply_ep = ipc::create_endpoint();
+        let vfs_ep = ipc::create_endpoint();
 
         // 5. Serial driver as a userspace server: IRQ4 + COM1 port window.
         let serial_ep = ipc::create_endpoint();
@@ -270,48 +271,8 @@ pub extern "C" fn _start() -> ! {
             crate::serial_println!("fb: graphical console disabled");
         }
 
-        // 7. Init + shell servers. Replies from init reach the shell over
-        //    their own endpoint, so nothing is shortcut through the kernel.
-        let mut init_caps = [None; 16];
-        init_caps[1] = Some(ipc::Capability {
-            kind: ipc::CapKind::Endpoint(init_ep),
-            rights: ipc::CAP_READ,
-            node: ipc::NO_NODE,
-        });
-        init_caps[2] = Some(ipc::Capability {
-            kind: ipc::CapKind::Endpoint(shell_reply_ep),
-            rights: ipc::CAP_WRITE,
-            node: ipc::NO_NODE,
-        });
-        let init_elf = include_bytes!(concat!(env!("OUT_DIR"), "/init.elf"));
-        match user::launch(init_elf, init_caps) {
-            Ok(tid) => crate::serial_println!("init thread id = {}", tid),
-            Err(e) => panic!("init launch failed: {:?}", e),
-        }
-
-        let mut shell_caps = [None; 16];
-        shell_caps[1] = Some(ipc::Capability {
-            kind: ipc::CapKind::Endpoint(init_ep),
-            rights: ipc::CAP_WRITE,
-            node: ipc::NO_NODE,
-        });
-        shell_caps[2] = Some(ipc::Capability {
-            kind: ipc::CapKind::Endpoint(shell_in_ep),
-            rights: ipc::CAP_READ,
-            node: ipc::NO_NODE,
-        });
-        shell_caps[3] = Some(ipc::Capability {
-            kind: ipc::CapKind::Endpoint(shell_reply_ep),
-            rights: ipc::CAP_READ,
-            node: ipc::NO_NODE,
-        });
-        let shell_elf = include_bytes!(concat!(env!("OUT_DIR"), "/shell.elf"));
-        match user::launch(shell_elf, shell_caps) {
-            Ok(tid) => crate::serial_println!("shell thread id = {}", tid),
-            Err(e) => panic!("shell launch failed: {:?}", e),
-        }
-
-        crate::serial_println!("Milestone 7: init + shell spawned");
+        // 7. init + shell are spawned by the `initd` supervisor below with
+        //    explicit capability grants; the kernel only creates endpoints.
 
         // 7b. Virtio-net driver. The kernel only locates the PCI function
         //     and grants bounded I/O + DMA capabilities; the driver lives
@@ -341,6 +302,89 @@ pub extern "C" fn _start() -> ! {
             }
             None => crate::serial_println!("Milestone 9: virtio-net not present (skipped)"),
         }
+
+        // 7d. Virtio-blk driver. Like net, the kernel only locates the PCI
+        //     function and grants bounded I/O + DMA capabilities; the
+        //     virtqueue and NXFS live in ring 3.
+        let blk_ep = ipc::create_endpoint();
+        match pci::find_virtio_blk() {
+            Some(dev) => {
+                let mut blk_caps = [None; 16];
+                blk_caps[0] = Some(ipc::Capability {
+                    kind: ipc::CapKind::IoPort {
+                        base: dev.io_base,
+                        len: dev.io_len,
+                    },
+                    rights: ipc::CAP_READ | ipc::CAP_WRITE,
+                    node: ipc::NO_NODE,
+                });
+                blk_caps[1] = Some(ipc::Capability {
+                    kind: ipc::CapKind::Dma { len: 64 * 1024 },
+                    rights: ipc::CAP_READ | ipc::CAP_WRITE,
+                    node: ipc::NO_NODE,
+                });
+                blk_caps[2] = Some(ipc::Capability {
+                    kind: ipc::CapKind::Endpoint(blk_ep),
+                    rights: ipc::CAP_READ,
+                    node: ipc::NO_NODE,
+                });
+                let blk_elf = include_bytes!(concat!(env!("OUT_DIR"), "/blk.elf"));
+                match user::launch(blk_elf, blk_caps) {
+                    Ok(tid) => crate::serial_println!("blk thread id = {}", tid),
+                    Err(e) => panic!("blk launch failed: {:?}", e),
+                }
+                crate::serial_println!("Milestone 11: virtio-blk driver spawned");
+            }
+            None => crate::serial_println!("Milestone 11: virtio-blk not present (skipped)"),
+        }
+
+        // 7e. Software-service supervisor (`initd`). It spawns VFS, init and
+        //     shell with explicit capability grants, observes exit/fault via
+        //     the notification and restarts a dead service.
+        let svc_notify = ipc::create_notification().expect("notification pool");
+        let mut svc_caps = [None; 16];
+        svc_caps[0] = Some(ipc::Capability {
+            kind: ipc::CapKind::Endpoint(blk_ep),
+            rights: ipc::CAP_READ | ipc::CAP_WRITE,
+            node: ipc::NO_NODE,
+        });
+        svc_caps[1] = Some(ipc::Capability {
+            kind: ipc::CapKind::Endpoint(vfs_ep),
+            rights: ipc::CAP_READ | ipc::CAP_WRITE,
+            node: ipc::NO_NODE,
+        });
+        svc_caps[2] = Some(ipc::Capability {
+            kind: ipc::CapKind::Endpoint(init_ep),
+            rights: ipc::CAP_READ | ipc::CAP_WRITE,
+            node: ipc::NO_NODE,
+        });
+        svc_caps[3] = Some(ipc::Capability {
+            kind: ipc::CapKind::Endpoint(shell_in_ep),
+            rights: ipc::CAP_READ | ipc::CAP_WRITE,
+            node: ipc::NO_NODE,
+        });
+        svc_caps[4] = Some(ipc::Capability {
+            kind: ipc::CapKind::Endpoint(shell_reply_ep),
+            rights: ipc::CAP_READ | ipc::CAP_WRITE,
+            node: ipc::NO_NODE,
+        });
+        svc_caps[5] = Some(ipc::Capability {
+            kind: ipc::CapKind::Dma { len: 256 * 1024 },
+            rights: ipc::CAP_READ | ipc::CAP_WRITE,
+            node: ipc::NO_NODE,
+        });
+        svc_caps[6] = Some(ipc::Capability {
+            kind: ipc::CapKind::Notification(svc_notify),
+            rights: ipc::CAP_READ | ipc::CAP_WRITE | ipc::CAP_NOTIFY,
+            node: ipc::NO_NODE,
+        });
+        let initd_elf = include_bytes!(concat!(env!("OUT_DIR"), "/initd.elf"));
+        match user::launch(initd_elf, svc_caps) {
+            Ok(tid) => crate::serial_println!("initd thread id = {}", tid),
+            Err(e) => panic!("initd launch failed: {:?}", e),
+        }
+        crate::serial_println!("Milestone 12: supervisor spawned");
+        crate::serial_println!("Milestone 7: init + shell via supervisor");
 
         // 7c. v0.2 capability-lifecycle stand: the supervisor owns one
         //     endpoint, one notification, a DMA buffer and a control

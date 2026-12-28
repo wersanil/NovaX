@@ -192,6 +192,22 @@ pub fn ensure_current_cap_node(cap_idx: u64, cap: Capability) -> Option<u16> {
     }
 }
 
+/// Update the object kind and resource flags of a node.
+///
+/// `SYS_DMA_ALLOC` changes a `Dma` capability into `DmaMapped`; the CDT must
+/// follow so a later drop frees the allocated window instead of treating it
+/// as an unused grant template.
+pub fn update_node_kind(idx: u16, kind: CapKind) {
+    if idx == NO_NODE {
+        return;
+    }
+    let mut pool = CDT.lock();
+    if let Some(node) = pool.nodes.get_mut(idx as usize).and_then(|n| n.as_mut()) {
+        node.kind = kind;
+        node.flags = flags_for(kind);
+    }
+}
+
 /// Free one node without touching its children. Used only for rollback.
 pub fn free_node(idx: u16) {
     let mut pool = CDT.lock();
@@ -223,10 +239,16 @@ fn release_node(pool: &mut Pool, idx: u16) {
         }
     }
     if node.flags & F_DMA != 0 {
-        crate::dma::free_for(node.owner);
+        // Only an allocated window owns frames. An unused `Dma` capability
+        // (a grant template) must not free another capability's window.
+        if let CapKind::DmaMapped { phys, .. } = node.kind {
+            crate::dma::free_if(node.owner, phys);
+        }
     }
     if node.flags & F_SHM != 0 {
-        crate::shm::unmap_for(node.owner, pml4);
+        if let CapKind::Shm { phys, len } = node.kind {
+            crate::shm::unmap_phys(node.owner, pml4, phys, len as u64);
+        }
     }
 }
 
@@ -289,6 +311,19 @@ pub fn revoke_children(parent: u16) -> u32 {
         removed += before;
     }
     removed
+}
+
+/// Drop one capability and its whole subtree. Unlike [`revoke_children`],
+/// the root itself is removed and its owning cspace slot is cleared.
+pub fn drop_root(idx: u16) {
+    if idx == NO_NODE {
+        return;
+    }
+    let mut pool = CDT.lock();
+    if pool.nodes.get(idx as usize).copied().flatten().is_none() {
+        return;
+    }
+    kill_subtree(&mut pool, idx);
 }
 
 fn count_subtree(pool: &Pool, root: u16) -> u32 {

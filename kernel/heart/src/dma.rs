@@ -4,8 +4,6 @@
 //! virtual address. The physical base is returned to userspace so it can
 //! program device registers (legacy virtio takes a page frame number).
 
-use alloc::vec::Vec;
-
 use novax_memory::{PageTableRef, PhysFrame, FRAME_SIZE, NO_EXEC, PRESENT, USER, WRITABLE};
 use spin::Mutex;
 
@@ -83,36 +81,34 @@ pub fn alloc_for_current(len: u32, out_ptr: u64) -> Result<(u64, u64), DmaError>
         let hhdm = m.frames.hhdm();
         let mut paging = PageTableRef::from_phys(pml4, hhdm);
 
-        let mut frames: Vec<PhysFrame> = Vec::with_capacity(pages as usize);
-        for _ in 0..pages {
-            frames.push(m.frames.alloc().ok_or(DmaError::OutOfFrames)?);
-        }
+        // Legacy virtio programs device descriptors with physical addresses,
+        // so the whole window must be one contiguous run.
+        let base = m
+            .frames
+            .alloc_contiguous(pages)
+            .ok_or(DmaError::OutOfFrames)?;
+        let phys = base.start_address();
 
-        for i in 0..frames.len() {
-            let frame = frames[i];
-            let va = DMA_VIRT_BASE + i as u64 * FRAME_SIZE;
+        for i in 0..pages {
+            let va = DMA_VIRT_BASE + i * FRAME_SIZE;
+            let pa = phys + i * FRAME_SIZE;
             if paging
-                .map(
-                    va,
-                    frame.start_address(),
-                    PRESENT | USER | WRITABLE | NO_EXEC,
-                    &mut m.frames,
-                )
+                .map(va, pa, PRESENT | USER | WRITABLE | NO_EXEC, &mut m.frames)
                 .is_err()
             {
-                // Roll back the pages mapped so far; the address space is
-                // left exactly as we found it. Unmap cannot fail for pages
-                // we mapped in this loop, so the Result is best-effort.
+                // Roll back the pages mapped so far and the whole run; the
+                // address space and frame allocator are left as we found
+                // them.
                 for j in 0..i {
-                    let _ = paging.unmap(DMA_VIRT_BASE + j as u64 * FRAME_SIZE, &mut m.frames);
+                    let _ = paging.unmap(DMA_VIRT_BASE + j * FRAME_SIZE, &mut m.frames);
                 }
-                for f in &frames {
-                    m.frames.free(*f);
+                for f in 0..pages {
+                    m.frames.free(PhysFrame::containing(phys + f * FRAME_SIZE));
                 }
                 return Err(DmaError::MapFailed);
             }
 
-            let dst = (hhdm.as_u64() + frame.start_address()) as *mut u8;
+            let dst = (hhdm.as_u64() + pa) as *mut u8;
             // WHY unsafe: `dst` points into a frame we just mapped and own;
             // the length is exactly one page.
             unsafe {
@@ -120,7 +116,7 @@ pub fn alloc_for_current(len: u32, out_ptr: u64) -> Result<(u64, u64), DmaError>
             }
         }
 
-        Ok::<u64, DmaError>(frames[0].start_address())
+        Ok::<u64, DmaError>(phys)
     })?;
 
     if let Some(slot) = ALLOCS.lock().iter_mut().find(|a| a.is_none()) {
@@ -172,6 +168,37 @@ pub fn free_for(owner: ThreadId) {
     let Some(a) = record else {
         return;
     };
+    release_record(owner, a);
+}
+
+/// Release the DMA window owned by `owner` only when it starts at `phys`.
+///
+/// `SYS_CAP_DROP` uses this to avoid freeing an unrelated window when a
+/// process holds both an allocated `DmaMapped` capability and an unused
+/// `Dma` capability (for example the shell's buffer and the grant template
+/// it hands to children).
+pub fn free_if(owner: ThreadId, phys: u64) {
+    let record = {
+        let mut allocs = ALLOCS.lock();
+        let mut found = None;
+        for slot in allocs.iter_mut() {
+            if let Some(a) = *slot {
+                if a.owner == owner && a.phys == phys {
+                    found = Some(a);
+                    *slot = None;
+                    break;
+                }
+            }
+        }
+        found
+    };
+    let Some(a) = record else {
+        return;
+    };
+    release_record(owner, a);
+}
+
+fn release_record(owner: ThreadId, a: DmaAlloc) {
     unmap_window(a.pml4, a.pages);
     free_frames(a.phys, a.pages);
     crate::arch::x86_64::flush_tlb_remote(owner, a.pml4);

@@ -16,7 +16,7 @@
   <a href="https://github.com"><img alt="FreeMind Soft" src="https://img.shields.io/badge/FreeMind_Soft-project-39ff14?style=flat-square&labelColor=0b0f14"></a>
 </p>
 
-<p align="center"><sub>v0.2.0 · Capability Lifecycle & Async Notifications · <a href="docs/ARCHITECTURE.md">Architecture</a></sub></p>
+<p align="center"><sub>v0.3.0 · Storage, Process Lifecycle &amp; Supervisor · <a href="docs/ARCHITECTURE.md">Architecture</a></sub></p>
 
 ---
 
@@ -27,30 +27,31 @@ NovaX keeps the kernel small and authority explicit.
 - **No root.** There is no superuser, no `sudo`, no ambient authority. A server can touch only what its 16-slot capability space grants.
 - **Capabilities, not names.** There are no global handles, no `/dev` namespace, no implicit access. Every syscall is checked against `cspace`.
 - **Drivers are servers.** Serial, keyboard, shell, init and the virtio-net driver run in ring 3 and speak capability-checked IPC.
-- **Zero bloat.** No libc, no VFS, no ACPI, no network stack in ring 0. `Heart` routes; userspace decides.
+- **Zero bloat.** No libc, no VFS/filesystem, no ACPI, no network stack in ring 0. `Heart` routes; userspace decides.
 
 The result is a small multicore microkernel that is easy to audit and hard to accidentally over-privilege.
 
 ## // 01 — ARCHITECTURE
 
 ```
-+----------------------------------------------------------------+
-| RING 3 - SERVERS                                               |
-|                                                                |
-|   serial      kbd       init       shell       net     supervisor|
-|   COM1/IRQ4   IRQ1      commands   line        ARP/ICMP  mint/revoke |
-|      \         |          |          |          /              |   |
-|       +--------+----------+----------+---------+---------------+   |
-|                    capability-checked IPC + notifications          |
-+------------------------------|---------------------------------+
-                               | syscall / message
-+------------------------------|---------------------------------+
-| RING 0 - HEART                                                 |
-|                                                                |
-|   paging   SMP   scheduler   IPC   capabilities   IRQ routing  |
-|                                                                |
-|   no drivers   no filesystem   no policy   no root             |
-+----------------------------------------------------------------+
++----------------------------------------------------------------------+
+| RING 3 - SERVERS                                                     |
+|                                                                      |
+|  serial   kbd   fb   net   blk        vfs        initd   init  shell  |
+|  COM1     PS/2  GOP  virtio virtio     NXFS       spawn/  cmd   line   |
+|  IRQ4     IRQ1       -net  -blk        file ops   wait    reply files  |
+|     \      |     |      |      |          |          |       |     |   |
+|      +-----+-----+------+------+----------+----------+-------+-----+   |
+|                     capability-checked IPC + notifications            |
++-------------------------------|--------------------------------------+
+                                | syscall / message
++-------------------------------|--------------------------------------+
+| RING 0 - HEART                                                       |
+|                                                                      |
+|  paging  SMP  scheduler  IPC  capabilities  IRQ routing  ELF loader  |
+|                                                                      |
+|  no drivers  no filesystem  no block protocol  no policy  no root    |
++----------------------------------------------------------------------+
 ```
 
 `Heart` owns only what cannot safely live in userspace: physical frames,
@@ -115,12 +116,16 @@ cd novax
 
 ./tools/fetch_limine.sh
 cargo build --release -p novax_heart
+./tools/mkfs.sh --image build/disk.img --fresh
 ./tools/mkiso.sh
 ./tools/qemu_run.sh
 ```
 
-`qemu_run.sh` boots `build/novax.iso` with q35, 2 CPUs and a user-mode
-network backed by a legacy virtio-net device.
+`qemu_run.sh` boots `build/novax.iso` with q35, 2 CPUs, a legacy
+virtio-net device and a legacy virtio-blk disk backed by `build/disk.img`.
+The disk holds an NXFS v1 filesystem with `/readme.txt`, `/bin/hello` and
+`/bin/crash`; the kernel and all storage services still run without any
+built-in filesystem.
 
 ### Checks
 
@@ -132,6 +137,7 @@ network backed by a legacy virtio-net device.
 | `./tools/m8_test.sh` | 2 CPUs, workers on cpu0/cpu1, M5–M7 regressions |
 | `./tools/m9_test.sh` | virtio-net ARP + ICMP ping, M5–M8 regressions |
 | `./tools/v02_test.sh` | v0.2 mint/revoke, reply-cap, notification, respawn |
+| `./tools/v03_test.sh` | NXFS VFS, file ops, run-from-file, supervisor respawn, persistence after reboot |
 
 ```bash
 ./tools/test.sh
@@ -140,6 +146,7 @@ network backed by a legacy virtio-net device.
 ./tools/m8_test.sh
 ./tools/m9_test.sh
 ./tools/v02_test.sh
+./tools/v03_test.sh
 ```
 
 ## // 03 — REFERENCE BOOT LOG
@@ -185,39 +192,48 @@ docs/              architecture notes and assets
 
 Deep dive: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## // 05 — WHAT'S NEW IN v0.2.0
+## // 05 — WHAT'S NEW IN v0.3.0
 
-v0.2.0 is the capability-lifecycle and asynchronous-notification release.
-The old M5–M9 ABI is unchanged; the new calls continue at syscall 15.
+v0.3.0 adds userspace storage, process lifecycle and a service
+supervisor. The v0.2.0 ABI is unchanged; new calls continue at syscall 27.
 
-- **CDT + transitive revoke** — a fixed 256-node capability derivation
-  tree with `SYS_CAP_MINT` (rights can only shrink) and
-  `SYS_CAP_REVOKE`, which clears descendants and unmaps MMIO, DMA and
-  shared windows (with a targeted TLB shootdown IPI on vector `0x31`).
-- **Capability transfer over IPC** — `SEND_CAP`/`RECV_CAP` carry exactly
-  one capability in a 12-byte `IpcHeader`; the child node is created only
-  when the receiver installs it.
-- **One-shot reply capabilities** — `SYS_CALL`/`SYS_REPLY` give the
-  server a burn-after-use reply slot; the client's thread id is never
-  exposed.
-- **Notifications** — `Notification` objects with an `AtomicU64` badge
-  mask, `SIGNAL`/`WAIT`/`POLL`, and IRQ or child-process exit/fault
-  bindings.
-- **`SYS_SPAWN`** — embedded-program registry plus `CapGrant[]`, used by
-  the new `supervisor` stand: mint → call → deliberate fault → notify →
-  revoke → respawn → second call, all in `tools/v02_test.sh`.
-- **Process-death cleanup** — exit or a ring-3 fault notifies supervisors,
-  fails pending calls, revokes owned capabilities and releases DMA.
+- **Userspace virtio-blk** — a ring-3 driver (`blk`) owns the legacy
+  virtqueue, supports `INFO`/`READ`/`WRITE`/`FLUSH` over `SYS_CALL`, and
+  uses only granted `IoPort`, `Dma` and `Endpoint` capabilities. The
+  kernel only discovers the PCI function.
+- **NXFS v1 + VFS** — a small read/write filesystem (4 KiB blocks, fixed
+  inodes, directories) implemented by the `vfs` server. Mounting is
+  passing a block-device endpoint capability; there is no global `/dev`.
+  See `docs/NXFS.md` and `docs/STORAGE.md`.
+- **Bulk file I/O** — `Shm` mappings honour `CAP_WRITE`, and
+  `SYS_MAP_SHARED` replaces the caller's previous window. Servers map a
+  caller's `DmaMapped` buffer, copy through their own DMA, and release
+  the capability with `SYS_CAP_DROP`.
+- **Process lifecycle** — `SYS_SPAWN_IMAGE` loads an ELF from memory
+  (≤256 KiB); `SYS_WAIT` blocks on a `Process` capability and returns
+  `{status, reason}` (exit code or fault vector). `SYS_CAP_DROP` releases
+  a capability and its CDT subtree with targeted DMA/Shm cleanup.
+- **Supervisor (`initd`)** — spawns `vfs`, `init` and `shell` with
+  explicit grants, observes exit/fault through notifications + `SYS_WAIT`,
+  and restarts dead services.
+- **Shell file commands** — `ls`, `cat`, `write`, `mkdir`, `rm`, `sync`,
+  `run` (spawns an ELF read from NXFS and prints its exit status), `exit`.
+- **Persistence** — `tools/v03_test.sh` writes a file, syncs, reboots the
+  same disk image and reads it back.
+- **Contiguous DMA + CDT cleanup** — the frame allocator provides
+  physically contiguous runs for legacy virtio, and capability cleanup
+  frees only the matching DMA/Shm window.
 
 ## // 06 — STATUS
 
-v0.2.0 is a working research kernel, not a general-purpose OS.
+v0.3.0 is a working research kernel, not a general-purpose OS.
 
 - Graphics runs over the boot-time GOP/VBE linear framebuffer via userspace/fb (no runtime modesetting or 2D/3D hardware acceleration yet).
-- Legacy virtio only; the net driver polls the used ring (no MSI-X).
+- Legacy virtio only; net and block drivers poll the used ring (no MSI-X).
 - Networking is ARP + ICMP only; no DHCP, UDP or TCP.
-- Minimal process model: `SYS_SPAWN` with embedded programs; no fork/exec/wait, no VFS, no ACPI, no SMAP/SMEP.
-- Fixed limits: 16 caps per thread, 64-byte messages, 1024-message queues, 8 CPUs, one DMA window, 256 CDT nodes.
+- Storage is NXFS v1 on one virtio-blk device: no journaling, one mount, absolute paths, one VFS endpoint as the authority over the tree; `sync` flushes the device.
+- Process model: `SYS_SPAWN` for embedded services and `SYS_SPAWN_IMAGE` for ELFs from files; `SYS_WAIT` reports exit code or fault vector. No fork/exec, ACPI or SMAP/SMEP.
+- Fixed limits: 16 caps per thread, 64-byte messages, 1024-message queues, 8 CPUs, one DMA/shared/MMIO window per process, 256 CDT nodes, 64 VFS handles.
 
 These are deliberate scope choices for an auditable core, not hidden
 shortcuts. The full list lives in the architecture document.
@@ -236,4 +252,4 @@ See [LICENSE](LICENSE).
 
 ---
 
-<p align="center"><sub>NovaX v0.2.0 · FreeMind Soft · small kernel, explicit authority</sub></p>
+<p align="center"><sub>NovaX v0.3.0 · FreeMind Soft · small kernel, explicit authority</sub></p>

@@ -15,6 +15,8 @@ if [ -n "${QEMU_DISPLAY:-}" ]; then
     DISPLAY_ARGS=(-display "$QEMU_DISPLAY")
 fi
 
+[ -f "$ROOT/build/disk.img" ] || "$ROOT/tools/mkfs.sh" --image "$ROOT/build/disk.img"
+
 exec qemu-system-x86_64 \
     -M q35 \
     -smp 2 \
@@ -26,6 +28,8 @@ exec qemu-system-x86_64 \
     -no-shutdown \
     -boot d \
     -cdrom "$ISO" \
+    -drive "file=$ROOT/build/disk.img,format=raw,if=none,id=disk0" \
+    -device virtio-blk-pci,drive=disk0,disable-modern=on \
     -netdev user,id=n0 \
     -device virtio-net-pci,netdev=n0,disable-modern=on \
     "$@"

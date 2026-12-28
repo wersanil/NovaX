@@ -79,6 +79,16 @@ pub enum CapKind {
     Process(ThreadId),
 }
 
+/// Kind seen by a receiver after a capability transfer. An allocated DMA
+/// window becomes a shared view (writable only if the sender granted
+/// `CAP_WRITE`); every other kind is transferred unchanged.
+pub fn transfer_kind(kind: CapKind) -> CapKind {
+    match kind {
+        CapKind::DmaMapped { phys, len } => CapKind::Shm { phys, len },
+        other => other,
+    }
+}
+
 /// Right to receive from an endpoint.
 pub const CAP_READ: u32 = 1;
 /// Right to send to an endpoint or write an I/O port.
@@ -632,11 +642,23 @@ pub enum DeathReason {
     Fault,
 }
 
-/// Single cleanup point for a dying process: notify supervisors, fail
-/// pending calls, revoke every capability it owns (and their descendants)
-/// and release DMA/shared mappings.
-pub fn process_died(tid: ThreadId, reason: DeathReason) {
-    crate::sched::mark_died(tid);
+/// Single cleanup point for a dying process: record its exit status, wake
+/// waiters, notify supervisors, fail pending calls, revoke every capability
+/// it owns (and their descendants) and release DMA/shared mappings.
+///
+/// `detail` is the exit code for [`DeathReason::Exit`] and the exception
+/// vector for [`DeathReason::Fault`].
+pub fn process_died(tid: ThreadId, reason: DeathReason, detail: u64) {
+    let reason_code = match reason {
+        DeathReason::Exit => 0,
+        DeathReason::Fault => 1,
+    };
+    let waiters = crate::sched::set_exit_info(tid, detail, reason_code);
+    for waiter in waiters {
+        if waiter != 0 {
+            crate::sched::wake_thread(waiter - 1);
+        }
+    }
     let source = match reason {
         DeathReason::Exit => BindSource::Exit,
         DeathReason::Fault => BindSource::Fault,

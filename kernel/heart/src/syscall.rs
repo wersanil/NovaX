@@ -4,10 +4,12 @@
 //! in `rax`. Errors are reported as `u64::MAX` (ENOSYS-style); the kernel
 //! internals use `Result` and only convert at this boundary.
 
+use alloc::vec::Vec;
+
 use crate::cdt;
 use crate::ipc::{
-    self, BindSource, CapKind, Capability, DeathReason, Message, PendingCap, CAP_NOTIFY, CAP_READ,
-    CAP_SLOT_NONE, CAP_WRITE, MAX_MSG_LEN, NO_NODE,
+    self, transfer_kind, BindSource, CapKind, Capability, DeathReason, Message, PendingCap,
+    CAP_NOTIFY, CAP_READ, CAP_SLOT_NONE, CAP_WRITE, MAX_MSG_LEN, NO_NODE,
 };
 use crate::memory_mut;
 use crate::sched;
@@ -40,6 +42,9 @@ const SYS_NOTIFY_POLL: u64 = 23;
 const SYS_NOTIFY_BIND: u64 = 24;
 const SYS_SPAWN: u64 = 25;
 const SYS_MAP_SHARED: u64 = 26;
+const SYS_SPAWN_IMAGE: u64 = 27;
+const SYS_WAIT: u64 = 28;
+const SYS_CAP_DROP: u64 = 29;
 
 const HDR_MAGIC: u32 = ipc::CAP_HEADER_MAGIC;
 const HDR_LEN: usize = ipc::CAP_HEADER_LEN;
@@ -81,6 +86,9 @@ pub extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64,
         SYS_NOTIFY_BIND => sys_notify_bind(a1, a2, a3, a4),
         SYS_SPAWN => sys_spawn(a1, a2, a3, a4),
         SYS_MAP_SHARED => sys_map_shared(a1, a2),
+        SYS_SPAWN_IMAGE => sys_spawn_image(a1, a2, a3, a4, a5),
+        SYS_WAIT => sys_wait(a1, a2),
+        SYS_CAP_DROP => sys_cap_drop(a1),
         _ => u64::MAX, // ENOSYS
     }
 }
@@ -164,7 +172,7 @@ fn sys_recv(cap_idx: u64, ptr: u64, max_len: u64) -> u64 {
 
 fn sys_exit(code: i32) -> ! {
     crate::serial_println!("user: exit({})", code);
-    ipc::process_died(sched::current_id(), DeathReason::Exit);
+    ipc::process_died(sched::current_id(), DeathReason::Exit, code as i64 as u64);
     sched::exit_current()
 }
 
@@ -172,13 +180,6 @@ fn sys_exit(code: i32) -> ! {
 
 fn ensure_node(cap_idx: u64, cap: Capability) -> Option<u16> {
     cdt::ensure_current_cap_node(cap_idx, cap)
-}
-
-fn transfer_kind(kind: CapKind) -> CapKind {
-    match kind {
-        CapKind::DmaMapped { phys, len } => CapKind::Shm { phys, len },
-        other => other,
-    }
 }
 
 /// Create a reduced child capability in the first free cspace slot.
@@ -539,13 +540,14 @@ fn sys_notify_bind(cap_idx: u64, source: u64, src_cap_idx: u64, badge: u64) -> u
 
 // --- Spawn ------------------------------------------------------------------
 
-fn sys_spawn(prog_id: u64, grants_ptr: u64, grants_len: u64, out_ptr: u64) -> u64 {
-    if grants_len > 64 || grants_len % 8 != 0 || !user_range_ok(out_ptr, 8, true) {
-        return u64::MAX;
+/// Parse the fixed `CapGrant[]` wire format shared by both spawn calls.
+fn read_grants(grants_ptr: u64, grants_len: u64) -> Option<(usize, [crate::user::CapGrant; 8])> {
+    if grants_len > 64 || grants_len % 8 != 0 {
+        return None;
     }
     let mut raw = [0u8; 64];
     if copy_from_user(&mut raw[..grants_len as usize], grants_ptr).is_err() {
-        return u64::MAX;
+        return None;
     }
     let mut grants = [crate::user::CapGrant {
         src_slot: 0,
@@ -562,19 +564,126 @@ fn sys_spawn(prog_id: u64, grants_ptr: u64, grants_len: u64, out_ptr: u64) -> u6
             raw[i * 8 + 7],
         ]);
     }
+    Some((count, grants))
+}
+
+fn write_spawn_meta(out_ptr: u64, slot: u8) -> u64 {
+    let mut meta = [0u8; 8];
+    meta[0..4].copy_from_slice(&(slot as i32).to_le_bytes());
+    if copy_to_user(out_ptr, &meta).is_err() {
+        u64::MAX
+    } else {
+        0
+    }
+}
+
+fn sys_spawn(prog_id: u64, grants_ptr: u64, grants_len: u64, out_ptr: u64) -> u64 {
+    if !user_range_ok(out_ptr, 8, true) {
+        return u64::MAX;
+    }
+    let Some((count, grants)) = read_grants(grants_ptr, grants_len) else {
+        return u64::MAX;
+    };
     match crate::user::spawn_program(prog_id, &grants[..count]) {
-        Ok(slot) => {
-            let mut meta = [0u8; 8];
-            meta[0..4].copy_from_slice(&(slot as i32).to_le_bytes());
-            if copy_to_user(out_ptr, &meta).is_err() {
-                return u64::MAX;
-            }
-            0
-        }
+        Ok(slot) => write_spawn_meta(out_ptr, slot),
         Err(e) => {
             crate::serial_println!("spawn: failed: {:?}", e);
             u64::MAX
         }
+    }
+}
+
+/// Maximum image accepted by `SYS_SPAWN_IMAGE`; also the shell DMA size.
+const MAX_IMAGE_LEN: u64 = 256 * 1024;
+
+fn sys_spawn_image(
+    img_ptr: u64,
+    img_len: u64,
+    grants_ptr: u64,
+    grants_len: u64,
+    out_ptr: u64,
+) -> u64 {
+    if img_len == 0 || img_len > MAX_IMAGE_LEN || !user_range_ok(out_ptr, 8, true) {
+        return u64::MAX;
+    }
+    let Some((count, grants)) = read_grants(grants_ptr, grants_len) else {
+        return u64::MAX;
+    };
+    let mut image: Vec<u8> = Vec::new();
+    if image.try_reserve_exact(img_len as usize).is_err() {
+        return u64::MAX;
+    }
+    image.resize(img_len as usize, 0);
+    if copy_from_user(&mut image, img_ptr).is_err() {
+        return u64::MAX;
+    }
+    match crate::user::spawn_from_elf(&image, &grants[..count]) {
+        Ok(slot) => write_spawn_meta(out_ptr, slot),
+        Err(e) => {
+            crate::serial_println!("spawn image: failed: {:?}", e);
+            u64::MAX
+        }
+    }
+}
+
+fn sys_wait(proc_cap: u64, out_ptr: u64) -> u64 {
+    if !user_range_ok(out_ptr, 16, true) {
+        return u64::MAX;
+    }
+    let cap = match sched::get_current_cap(proc_cap) {
+        Some(c) => c,
+        None => return u64::MAX,
+    };
+    if cap.rights & CAP_READ == 0 {
+        return u64::MAX;
+    }
+    let tid = match cap.kind {
+        CapKind::Process(tid) => tid,
+        _ => return u64::MAX,
+    };
+    let me = sched::current_id();
+    loop {
+        if let Some((status, reason)) = sched::exit_info(tid) {
+            let mut out = [0u8; 16];
+            out[0..8].copy_from_slice(&status.to_le_bytes());
+            out[8..12].copy_from_slice(&reason.to_le_bytes());
+            return if copy_to_user(out_ptr, &out).is_ok() {
+                0
+            } else {
+                u64::MAX
+            };
+        }
+        match sched::register_waiter(tid, me) {
+            sched::WaitRegistration::Registered => sched::block_current(),
+            // The child died between the status check and registration;
+            // loop once more to read the recorded status.
+            sched::WaitRegistration::Dead => continue,
+            sched::WaitRegistration::Full => return u64::MAX,
+        }
+    }
+}
+
+fn sys_cap_drop(cap_idx: u64) -> u64 {
+    let cap = match sched::get_current_cap(cap_idx) {
+        Some(c) => c,
+        None => return 0,
+    };
+    if let CapKind::Reply(id) = cap.kind {
+        ipc::reply_fail(id);
+    }
+    let node = if cap.node != NO_NODE && cdt::exists(cap.node) {
+        Some(cap.node)
+    } else {
+        cdt::ensure_current_cap_node(cap_idx, cap)
+    };
+    match node {
+        Some(n) => {
+            cdt::drop_root(n);
+            0
+        }
+        // No CDT node could be allocated: keep the capability instead of
+        // clearing the slot and leaking its MMIO/DMA/Shm mapping.
+        None => u64::MAX,
     }
 }
 
@@ -781,6 +890,9 @@ fn sys_dma_alloc(cap_idx: u64, out_ptr: u64) -> u64 {
     match crate::dma::alloc_for_current(len, out_ptr) {
         Ok((_, phys)) => {
             sched::set_current_cap_kind(cap_idx, CapKind::DmaMapped { phys, len });
+            // Keep the CDT node in sync so a later drop frees this window
+            // instead of treating the capability as an unused grant.
+            cdt::update_node_kind(cap.node, CapKind::DmaMapped { phys, len });
             0
         }
         Err(e) => {

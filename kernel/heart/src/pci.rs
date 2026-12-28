@@ -14,6 +14,8 @@ const VIRTIO_VENDOR: u16 = 0x1AF4;
 /// Transitional virtio-net (legacy I/O BAR). Scripts boot QEMU with
 /// `disable-modern=on`, which pins the device to this ID.
 const VIRTIO_NET_LEGACY: u16 = 0x1000;
+/// Transitional virtio-blk (legacy I/O BAR).
+const VIRTIO_BLK_LEGACY: u16 = 0x1001;
 
 const PCI_COMMAND: u8 = 0x04;
 const PCI_BAR0: u8 = 0x10;
@@ -113,26 +115,35 @@ fn io_bar_size(bus: u8, device: u8, function: u8, offset: u8) -> u16 {
     (!usable).wrapping_add(1) as u16
 }
 
-/// Find the transitional virtio-net device on the root bus.
-pub fn find_virtio_net() -> Option<VirtioNet> {
+/// Where a legacy virtio-blk device lives, in capability terms.
+#[derive(Clone, Copy, Debug)]
+pub struct VirtioBlk {
+    /// First I/O port of BAR0.
+    pub io_base: u16,
+    /// Window length in bytes.
+    pub io_len: u16,
+    /// PCI interrupt line; the driver currently polls the used ring.
+    #[allow(dead_code)]
+    pub irq: u8,
+}
+
+/// Find a transitional virtio function on the root bus and enable it.
+fn find_legacy(device_id: u16, name: &str) -> Option<(u16, u16, u8)> {
     for device in 0..32u8 {
         let vendor = read16(0, device, 0, 0x00);
-        if vendor == 0xFFFF {
-            continue;
-        }
-        if vendor != VIRTIO_VENDOR {
+        if vendor == 0xFFFF || vendor != VIRTIO_VENDOR {
             continue;
         }
 
         let id = read16(0, device, 0, 0x02);
-        if id != VIRTIO_NET_LEGACY {
+        if id != device_id {
             continue;
         }
 
         let bar0 = read32(0, device, 0, PCI_BAR0);
         if bar0 & 1 == 0 {
             // A memory BAR means modern-only virtio; the legacy register
-            // layout this driver speaks is not available.
+            // layout these drivers speak is not available.
             continue;
         }
 
@@ -150,17 +161,32 @@ pub fn find_virtio_net() -> Option<VirtioNet> {
         );
 
         crate::serial_println!(
-            "pci: virtio-net 1af4:{:04x} io=0x{:04x}+0x{:x} irq={}",
+            "pci: {} 1af4:{:04x} io=0x{:04x}+0x{:x} irq={}",
+            name,
             id,
             io_base,
             io_len,
             irq
         );
-        return Some(VirtioNet {
-            io_base,
-            io_len,
-            irq,
-        });
+        return Some((io_base, io_len, irq));
     }
     None
+}
+
+/// Find the transitional virtio-net device on the root bus.
+pub fn find_virtio_net() -> Option<VirtioNet> {
+    find_legacy(VIRTIO_NET_LEGACY, "virtio-net").map(|(io_base, io_len, irq)| VirtioNet {
+        io_base,
+        io_len,
+        irq,
+    })
+}
+
+/// Find the transitional virtio-blk device on the root bus.
+pub fn find_virtio_blk() -> Option<VirtioBlk> {
+    find_legacy(VIRTIO_BLK_LEGACY, "virtio-blk").map(|(io_base, io_len, irq)| VirtioBlk {
+        io_base,
+        io_len,
+        irq,
+    })
 }

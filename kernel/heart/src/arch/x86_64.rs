@@ -506,27 +506,31 @@ fn from_user(frame: &InterruptStackFrame) -> bool {
 /// A ring-3 exception must not take the kernel down: terminate the faulty
 /// thread and let the scheduler pick another one. Faults from ring 0 still
 /// panic, because they indicate a kernel bug.
-fn kill_user_thread(what: &str, frame: &InterruptStackFrame) -> ! {
+fn kill_user_thread(what: &str, vector: u64, frame: &InterruptStackFrame) -> ! {
     serial_println!(
         "user fault: {} at rip={:#x} rsp={:#x}",
         what,
         frame.instruction_pointer.as_u64(),
         frame.stack_pointer.as_u64()
     );
-    crate::ipc::process_died(crate::sched::current_id(), crate::ipc::DeathReason::Fault);
+    crate::ipc::process_died(
+        crate::sched::current_id(),
+        crate::ipc::DeathReason::Fault,
+        vector,
+    );
     crate::sched::exit_current()
 }
 
 extern "x86-interrupt" fn divide_error_handler(frame: InterruptStackFrame) {
     if from_user(&frame) {
-        kill_user_thread("divide error", &frame);
+        kill_user_thread("divide error", 0, &frame);
     }
     panic!("divide error at {:#x}", frame.instruction_pointer.as_u64());
 }
 
 extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
     if from_user(&frame) {
-        kill_user_thread("invalid opcode", &frame);
+        kill_user_thread("invalid opcode", 6, &frame);
     }
     panic!(
         "invalid opcode at {:#x}",
@@ -536,7 +540,7 @@ extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
 
 extern "x86-interrupt" fn stack_segment_fault_handler(frame: InterruptStackFrame, error_code: u64) {
     if from_user(&frame) {
-        kill_user_thread("stack segment fault", &frame);
+        kill_user_thread("stack segment fault", 12, &frame);
     }
     panic!(
         "stack segment fault: error={:#x} rip={:#x}",
@@ -547,7 +551,7 @@ extern "x86-interrupt" fn stack_segment_fault_handler(frame: InterruptStackFrame
 
 extern "x86-interrupt" fn general_protection_handler(frame: InterruptStackFrame, error_code: u64) {
     if from_user(&frame) {
-        kill_user_thread("general protection", &frame);
+        kill_user_thread("general protection", 13, &frame);
     }
     panic!(
         "general protection fault: error={:#x} rip={:#x}",
@@ -572,7 +576,11 @@ extern "x86-interrupt" fn page_fault_handler(
             error_code,
             frame.instruction_pointer.as_u64()
         );
-        crate::ipc::process_died(crate::sched::current_id(), crate::ipc::DeathReason::Fault);
+        crate::ipc::process_died(
+            crate::sched::current_id(),
+            crate::ipc::DeathReason::Fault,
+            14,
+        );
         crate::sched::exit_current();
     }
     panic!(
@@ -585,7 +593,7 @@ extern "x86-interrupt" fn page_fault_handler(
 
 extern "x86-interrupt" fn alignment_check_handler(frame: InterruptStackFrame, error_code: u64) {
     if from_user(&frame) {
-        kill_user_thread("alignment check", &frame);
+        kill_user_thread("alignment check", 17, &frame);
     }
     panic!(
         "alignment check: error={:#x} rip={:#x}",

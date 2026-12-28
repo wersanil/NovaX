@@ -6,6 +6,7 @@
 //! kernel can `include_bytes!` them.
 
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -30,6 +31,11 @@ fn main() {
     let abi = root.join("userspace/common/abi.rs");
     println!("cargo:rerun-if-changed={}", abi.display());
 
+    // ELFs are also copied here so the host `mkfs.py` can place programs
+    // such as `/bin/hello` on an NXFS image.
+    let user_out = root.join("build/user");
+    fs::create_dir_all(&user_out).expect("create build/user");
+
     let user_progs = [
         "client",
         "server",
@@ -42,6 +48,11 @@ fn main() {
         "supervisor",
         "v02_server",
         "v02_client",
+        "blk",
+        "vfs",
+        "initd",
+        "hello",
+        "crash",
     ];
     for prog in user_progs {
         let user_dir = root.join(format!("userspace/{prog}"));
@@ -80,6 +91,9 @@ fn main() {
         if !status.success() {
             panic!("{prog} build failed");
         }
+
+        fs::copy(&dest, user_out.join(format!("{prog}.elf")))
+            .unwrap_or_else(|e| panic!("failed to copy {prog}.elf: {e}"));
 
         println!("cargo:rerun-if-changed={}", src.display());
         println!("cargo:rerun-if-changed={}", user_ld.display());

@@ -4,9 +4,9 @@
 //!   "echo <text>" -> "<text>"
 //!   anything else -> "unknown command"
 //!
-//! Wiring (capabilities granted by the kernel at spawn):
-//!   cap 1 = Endpoint(command endpoint)  (CAP_READ)
-//!   cap 2 = Endpoint(shell reply)       (CAP_WRITE)
+//! Wiring (capabilities granted by the supervisor at spawn):
+//!   cap 0 = Endpoint(command endpoint)  (CAP_READ)
+//!   cap 1 = Endpoint(shell reply)       (CAP_WRITE)
 //!
 //! init does not print anything itself: the reply must travel over IPC
 //! and be rendered by the shell, which is what M7 demonstrates.
@@ -17,8 +17,8 @@
 #[path = "../../common/abi.rs"]
 mod abi;
 
-const CAP_CMD: u64 = 1;
-const CAP_REPLY: u64 = 2;
+const CAP_CMD: u64 = 0;
+const CAP_REPLY: u64 = 1;
 
 const ECHO_PREFIX: &[u8] = b"echo ";
 const UNKNOWN: &[u8] = b"unknown command";
